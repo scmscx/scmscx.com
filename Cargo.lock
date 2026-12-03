@@ -482,12 +482,15 @@ dependencies = [
  "log",
  "prometheus-client",
  "reqwest",
+ "sha1",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
  "uuid",
  "webp",
+ "zstd",
 ]
 
 [[package]]
