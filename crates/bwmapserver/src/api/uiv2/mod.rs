@@ -258,10 +258,12 @@ pub async fn get_minimap(
     // serving it past the gate; computed once for both the GSFS and DB paths.
     let restricted = nsfw || blackholed;
 
-    if let Ok(endpoint) = std::env::var("GSFSFE_ENDPOINT") {
+    let gsfs_key = chkblob_hash.parse::<bwblob::ChkblobHash>().ok();
+
+    if let (Ok(endpoint), Some(hash)) = (std::env::var("GSFSFE_ENDPOINT"), gsfs_key) {
         match tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            gsfs_get_minimap(&reqwest_client, &endpoint, chkblob_hash.as_str()),
+            gsfs_get_minimap(&reqwest_client, &endpoint, hash),
         )
         .await
         {
@@ -286,14 +288,12 @@ pub async fn get_minimap(
 
     let minimap = db::get_minimap(chkblob_hash.clone(), pool.clone()).await?.2;
 
-    if let Ok(endpoint) = std::env::var("GSFSFE_ENDPOINT") {
+    if let (Ok(endpoint), Some(hash)) = (std::env::var("GSFSFE_ENDPOINT"), gsfs_key) {
         tokio::task::spawn({
             let minimap = minimap.clone();
             let reqwest_client = reqwest_client.clone();
             async move {
-                match gsfs_put_minimap(&reqwest_client, &endpoint, chkblob_hash.as_str(), minimap)
-                    .await
-                {
+                match gsfs_put_minimap(&reqwest_client, &endpoint, hash, minimap).await {
                     Ok(()) => {
                         info!("Successfully uploaded minimap to gsfs");
                     }

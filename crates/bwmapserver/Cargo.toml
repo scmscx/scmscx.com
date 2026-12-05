@@ -11,6 +11,7 @@ bwcommon = { path = "../bwcommon" }
 common = { path = "../common" }
 backblaze = { path = "../backblaze" }
 bwmpq = { path = "../bwmpq" }
+bwblob = { path = "../bwblob" }
 
 cached = { version = "0.56.0", features = ["async", "proc_macro"] }
 
@@ -78,7 +79,6 @@ prometheus-client = "0.24"
 # bitreader = ""
 # flate2 = "*"
 # hex = "*"
-zstd = "0.13.3"
 
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["registry", "env-filter"] }

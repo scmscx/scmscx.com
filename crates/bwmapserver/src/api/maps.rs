@@ -113,8 +113,8 @@ pub async fn get_map(
     let mut retries_remaining = 5;
     let mut bad_version = None;
 
-    if let Ok(endpoint) = std::env::var("GSFSFE_ENDPOINT") {
-        match gsfs_get_mapblob(&reqwest_client, &endpoint, &mapblob_hash).await {
+    if let (Ok(endpoint), Ok(hash)) = (std::env::var("GSFSFE_ENDPOINT"), mapblob_hash.parse()) {
+        match gsfs_get_mapblob(&reqwest_client, &endpoint, hash).await {
             Ok(mut stream) => {
                 register_counter!(
                     "scmscx",

@@ -236,7 +236,7 @@ pub async fn map(
                     nsfw,
                     blackholed,
                     denorm_scenario,
-                    length,
+                    chkblob.hash as chkblob_hash,
                     ver,
                     data
                 from
@@ -262,17 +262,9 @@ pub async fn map(
         }
 
         // NULL together until the map has been processed.
-        let chkblob = match (
-            rows[0].try_get::<_, Option<i64>>("length")?,
-            rows[0].try_get::<_, Option<i64>>("ver")?,
-            rows[0].try_get::<_, Option<Vec<u8>>>("data")?,
-        ) {
-            (Some(length), Some(ver), Some(data)) => {
-                bwcommon::ensure!(ver == 1);
-                zstd::bulk::decompress(data.as_slice(), length as usize)?
-            }
-            _ => Vec::new(),
-        };
+        let chkblob = crate::db::decode_chkblob_row(&rows[0])
+            .await?
+            .map_or_default(bwblob::Chkblob::into_bytes);
 
         (
             chkblob,

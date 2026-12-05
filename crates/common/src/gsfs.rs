@@ -1,4 +1,5 @@
 use anyhow::Result;
+use bwblob::{ChkblobHash, EncodedChkblob, MapblobHash};
 use bytes::{Bytes, BytesMut};
 use futures::Stream;
 use futures_util::StreamExt;
@@ -106,7 +107,7 @@ async fn gsfs_get(
 pub async fn gsfs_get_map_image(
     client: &Client,
     endpoint: &str,
-    chkblob_hash: &str,
+    chkblob_hash: ChkblobHash,
 ) -> Result<impl Stream<Item = Result<Bytes, reqwest::Error>>> {
     gsfs_get(client, endpoint, format!("/img/{chkblob_hash}.webp")).await
 }
@@ -114,7 +115,7 @@ pub async fn gsfs_get_map_image(
 pub async fn gsfs_get_mapblob(
     client: &Client,
     endpoint: &str,
-    mapblob_hash: &str,
+    mapblob_hash: MapblobHash,
 ) -> Result<impl Stream<Item = Result<Bytes, reqwest::Error>>> {
     gsfs_get(client, endpoint, format!("/mapblob/{mapblob_hash}")).await
 }
@@ -137,7 +138,7 @@ pub async fn gsfs_put_file(
 pub async fn gsfs_put_minimap(
     client: &Client,
     endpoint: &str,
-    chkblob_hash: &str,
+    chkblob_hash: ChkblobHash,
     png_data: Vec<u8>,
 ) -> Result<()> {
     gsfs_put(
@@ -152,7 +153,7 @@ pub async fn gsfs_put_minimap(
 pub async fn gsfs_get_minimap(
     client: &Client,
     endpoint: &str,
-    chkblob_hash: &str,
+    chkblob_hash: ChkblobHash,
 ) -> Result<impl Stream<Item = Result<Bytes, reqwest::Error>>> {
     gsfs_get(client, endpoint, format!("/minimap/{chkblob_hash}")).await
 }
@@ -160,7 +161,7 @@ pub async fn gsfs_get_minimap(
 pub async fn gsfs_put_map_image(
     client: &Client,
     endpoint: &str,
-    chkblob_hash: &str,
+    chkblob_hash: ChkblobHash,
     data: Vec<u8>,
 ) -> Result<()> {
     gsfs_put_bytes(client, endpoint, &format!("/img/{chkblob_hash}.webp"), data).await
@@ -169,7 +170,7 @@ pub async fn gsfs_put_map_image(
 pub async fn gsfs_put_mapblob_file(
     client: &Client,
     endpoint: &str,
-    mapblob_hash: &str,
+    mapblob_hash: MapblobHash,
     path: impl AsRef<Path> + 'static,
 ) -> Result<()> {
     gsfs_put_file(client, endpoint, path, format!("/mapblob/{mapblob_hash}")).await
@@ -178,10 +179,10 @@ pub async fn gsfs_put_mapblob_file(
 pub async fn gsfs_put_chkblob(
     client: &Client,
     endpoint: &str,
-    chkblob_hash: &str,
-    data: Vec<u8>,
+    chkblob: EncodedChkblob,
 ) -> Result<()> {
-    gsfs_put_bytes(client, endpoint, &format!("/chkblob/{chkblob_hash}"), data).await
+    let path = format!("/chkblob/{}", chkblob.hash());
+    gsfs_put_bytes(client, endpoint, &path, chkblob.into_bytes()).await
 }
 
 async fn gsfs_put_bytes(client: &Client, endpoint: &str, path: &str, data: Vec<u8>) -> Result<()> {
@@ -197,7 +198,7 @@ async fn gsfs_put_bytes(client: &Client, endpoint: &str, path: &str, data: Vec<u
 pub async fn gsfs_download_mapblob_to_file(
     client: &Client,
     endpoint: &str,
-    mapblob_hash: &str,
+    mapblob_hash: MapblobHash,
     dest_path: impl AsRef<Path>,
 ) -> Result<()> {
     gsfs_download_to_file(

@@ -2,6 +2,8 @@ use crate::webutil::PoolExt;
 use argon2::Argon2;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
+use bb8_postgres::tokio_postgres::Row;
+use bwblob::{Chkblob, EncodedChkblob};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tracing::warn;
@@ -98,25 +100,38 @@ pub(crate) async fn get_chk(
     pool: bb8_postgres::bb8::Pool<
         bb8_postgres::PostgresConnectionManager<bb8_postgres::tokio_postgres::NoTls>,
     >,
-) -> Result<Vec<u8>, anyhow::Error> {
+) -> Result<Chkblob, anyhow::Error> {
     let con = pool.acquire().await?;
     let row = con
         .query_one(
             "
-            select length, ver, data
+            select hash as chkblob_hash, ver, data
             from chkblob
             where hash = $1",
             &[&chk_id],
         )
         .await?;
 
-    let length = row.try_get::<_, i64>("length")? as usize;
-    let ver = row.try_get::<_, i64>("ver")?;
-    let data = row.try_get::<_, Vec<u8>>("data")?;
+    decode_chkblob_row(&row)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("chkblob {chk_id} has no data"))
+}
 
-    anyhow::ensure!(ver == 1);
-
-    anyhow::Ok(zstd::bulk::decompress(data.as_slice(), length)?)
+/// `None` when the row's `left join` found no chkblob: the map is not yet
+/// processed.
+pub(crate) async fn decode_chkblob_row(row: &Row) -> anyhow::Result<Option<Chkblob>> {
+    let (Some(hash), Some(ver), Some(data)) = (
+        row.try_get::<_, Option<&str>>("chkblob_hash")?,
+        row.try_get::<_, Option<i64>>("ver")?,
+        row.try_get::<_, Option<Vec<u8>>>("data")?,
+    ) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(ver == 1, "chkblob {hash} has unknown ver {ver}");
+    let encoded = EncodedChkblob::from_stored(data, hash.parse()?);
+    Ok(Some(
+        tokio::task::spawn_blocking(move || encoded.decode()).await??,
+    ))
 }
 
 pub(crate) async fn get_minimap(

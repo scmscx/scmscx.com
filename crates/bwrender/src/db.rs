@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use bb8_postgres::tokio_postgres::NoTls;
 use bb8_postgres::{bb8::Pool, PostgresConnectionManager};
+use bwblob::{ChkblobHash, MapblobHash};
+use tracing::error;
 
 use crate::config::Config;
 
@@ -10,8 +12,8 @@ pub type DbPool = Pool<PostgresConnectionManager<NoTls>>;
 #[derive(Debug, Clone)]
 pub struct UnrenderedMap {
     pub map_id: i64,
-    pub chkblob_hash: String,
-    pub mapblob_hash: String,
+    pub chkblob_hash: ChkblobHash,
+    pub mapblob_hash: MapblobHash,
 }
 
 /// Setup the database connection pool
@@ -54,10 +56,18 @@ pub async fn get_unrendered_maps(pool: &DbPool) -> Result<Vec<UnrenderedMap>> {
 
     let maps = rows
         .into_iter()
-        .map(|row| UnrenderedMap {
-            map_id: row.get("id"),
-            chkblob_hash: row.get("chkblob"),
-            mapblob_hash: row.get("mapblob2"),
+        .filter_map(|row| {
+            let map_id: i64 = row.get("id");
+            let parsed = (|| {
+                anyhow::Ok(UnrenderedMap {
+                    map_id,
+                    chkblob_hash: row.get::<_, &str>("chkblob").parse()?,
+                    mapblob_hash: row.get::<_, &str>("mapblob2").parse()?,
+                })
+            })();
+            parsed
+                .inspect_err(|e| error!(map_id, error = %e, "Skipping map with an invalid hash"))
+                .ok()
         })
         .collect();
 
@@ -65,12 +75,12 @@ pub async fn get_unrendered_maps(pool: &DbPool) -> Result<Vec<UnrenderedMap>> {
 }
 
 /// Mark a map as rendered
-pub async fn mark_rendered(pool: &DbPool, chkblob_hash: &str) -> Result<()> {
+pub async fn mark_rendered(pool: &DbPool, chkblob_hash: ChkblobHash) -> Result<()> {
     let conn = pool.get().await.context("Failed to get connection")?;
 
     conn.execute(
         "UPDATE map SET rendered = true WHERE chkblob = $1",
-        &[&chkblob_hash],
+        &[&chkblob_hash.to_string()],
     )
     .await
     .context("Failed to mark map as rendered")?;

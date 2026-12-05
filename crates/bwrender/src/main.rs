@@ -3,14 +3,16 @@ mod db;
 mod encode;
 mod render;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use backblaze::api::{
     b2_authorize_account, b2_download_file_by_name, b2_get_upload_url, b2_upload_file,
     B2AuthorizeAccount, B2Error,
 };
+use bwblob::{ChkblobHash, EncodedChkblob, MapblobHash};
 use common::{register_counter, register_gauge, register_histogram};
 use futures_util::StreamExt;
 use render::RenderResult;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
@@ -140,8 +142,8 @@ struct PipelineTimings {
 struct RenderJob {
     temp_path: String,
     map_id: i64,
-    chkblob_hash: String,
-    mapblob_hash: String,
+    chkblob_hash: ChkblobHash,
+    mapblob_hash: MapblobHash,
     download_ms: u128,
     download_source: &'static str,
     map_size: u64,
@@ -156,8 +158,8 @@ struct RenderJob {
 struct EncodeJob {
     render_result: RenderResult,
     map_id: i64,
-    chkblob_hash: String,
-    mapblob_hash: String,
+    chkblob_hash: ChkblobHash,
+    mapblob_hash: MapblobHash,
     download_ms: u128,
     download_source: &'static str,
     render_ms: u128,
@@ -178,8 +180,8 @@ struct UploadJob {
     webp_data: Vec<u8>,
     minimap_png: Vec<u8>,
     map_id: i64,
-    chkblob_hash: String,
-    mapblob_hash: String,
+    chkblob_hash: ChkblobHash,
+    mapblob_hash: MapblobHash,
     timings: PipelineTimings,
     // Held only for its Drop side effect: releases the map id once this job is
     // fully processed. Never read, hence the allow.
@@ -575,62 +577,64 @@ async fn download_worker(
         let gsfs_result = common::gsfs::gsfs_download_mapblob_to_file(
             client,
             &config.gsfsfe_endpoint,
-            &map.mapblob_hash,
+            map.mapblob_hash,
             &temp_path,
         )
         .await;
 
-        let download_source = if let Err(e) = gsfs_result {
-            if config.backblaze_disabled {
-                register_counter!(
-                    "scmscx",
-                    render_stage,
-                    "Render pipeline stage outcomes, by stage and result",
-                    stage = "download",
-                    result = "error"
-                )
-                .inc();
-                error!(
+        let download_source = match gsfs_result {
+            Ok(()) => "gsfs",
+            Err(e) => {
+                if config.backblaze_disabled {
+                    register_counter!(
+                        "scmscx",
+                        render_stage,
+                        "Render pipeline stage outcomes, by stage and result",
+                        stage = "download",
+                        result = "error"
+                    )
+                    .inc();
+                    error!(
+                        worker_id = worker_id,
+                        chkblob_hash = %map.chkblob_hash,
+                        mapblob_hash = %map.mapblob_hash,
+                        error = %e,
+                        "GSFS download failed and Backblaze is disabled; cannot fetch map"
+                    );
+                    continue;
+                }
+
+                info!(
                     worker_id = worker_id,
                     chkblob_hash = %map.chkblob_hash,
                     mapblob_hash = %map.mapblob_hash,
                     error = %e,
-                    "GSFS download failed and Backblaze is disabled; cannot fetch map"
+                    "GSFS download failed, falling back to Backblaze B2"
                 );
-                continue;
-            }
 
-            info!(
-                worker_id = worker_id,
-                chkblob_hash = %map.chkblob_hash,
-                mapblob_hash = %map.mapblob_hash,
-                error = %e,
-                "GSFS download failed, falling back to Backblaze B2"
-            );
-
-            if let Err(e) =
-                download_from_b2_and_upload_to_gsfs(config, client, b2_auth, &map, &temp_path).await
-            {
-                register_counter!(
-                    "scmscx",
-                    render_stage,
-                    "Render pipeline stage outcomes, by stage and result",
-                    stage = "download",
-                    result = "error"
-                )
-                .inc();
-                error!(
-                    worker_id = worker_id,
-                    chkblob_hash = %map.chkblob_hash,
-                    mapblob_hash = %map.mapblob_hash,
-                    error = %e,
-                    "Failed to download map from B2"
-                );
-                continue;
+                if let Err(e) =
+                    download_from_b2_and_upload_to_gsfs(config, client, b2_auth, &map, &temp_path)
+                        .await
+                {
+                    register_counter!(
+                        "scmscx",
+                        render_stage,
+                        "Render pipeline stage outcomes, by stage and result",
+                        stage = "download",
+                        result = "error"
+                    )
+                    .inc();
+                    error!(
+                        worker_id = worker_id,
+                        chkblob_hash = %map.chkblob_hash,
+                        mapblob_hash = %map.mapblob_hash,
+                        error = %e,
+                        "Failed to download map from B2"
+                    );
+                    continue;
+                }
+                "b2"
             }
-            "b2"
-        } else {
-            "gsfs"
         };
 
         // Extract the CHK and store it: B2 first (the system of record), then
@@ -1001,7 +1005,7 @@ async fn upload_worker(
         if let Err(e) = common::gsfs::gsfs_put_map_image(
             client,
             &config.gsfsfe_endpoint,
-            &job.chkblob_hash,
+            job.chkblob_hash,
             job.webp_data,
         )
         .await
@@ -1026,7 +1030,7 @@ async fn upload_worker(
         if let Err(e) = common::gsfs::gsfs_put_minimap(
             client,
             &config.gsfsfe_endpoint,
-            &job.chkblob_hash,
+            job.chkblob_hash,
             job.minimap_png,
         )
         .await
@@ -1050,7 +1054,7 @@ async fn upload_worker(
 
         let upload_ms = start.elapsed().as_millis();
 
-        if let Err(e) = db::mark_rendered(pool, &job.chkblob_hash).await {
+        if let Err(e) = db::mark_rendered(pool, job.chkblob_hash).await {
             register_counter!(
                 "scmscx",
                 render_stage,
@@ -1146,13 +1150,6 @@ async fn get_or_refresh_b2_auth(
     Ok(auth)
 }
 
-/// Extract the chk from the downloaded map, check it hashes to the key the
-/// database has for it, and put it to B2 and then GSFS.
-///
-/// The bytes stored are zstd level 15, byte-identical in encoding to the
-/// Postgres `chkblob.data` column (`ver = 1`), so a reader can swap one source
-/// for the other without knowing which it hit. The uncompressed length stays in
-/// Postgres (`chkblob.length`), as it does today.
 async fn store_chkblob(
     config: &Config,
     client: &reqwest::Client,
@@ -1160,13 +1157,15 @@ async fn store_chkblob(
     map: &UnrenderedMap,
     temp_path: &str,
 ) -> Result<()> {
-    let path = temp_path.to_owned();
-    let expected_hash = map.chkblob_hash.clone();
-    let compressed = tokio::task::spawn_blocking(move || {
-        let chk = bwmpq::get_chk_from_mpq_filename(&path)?;
-        encode_chkblob(&chk, &expected_hash)
-    })
-    .await??;
+    let encoded = {
+        let path = temp_path.to_owned();
+        let expected = map.chkblob_hash;
+        tokio::task::spawn_blocking(move || -> Result<EncodedChkblob> {
+            let chk = bwmpq::extract_chkblob(Path::new(&path))?.expect_hash(expected)?;
+            Ok(chk.encode()?)
+        })
+        .await??
+    };
 
     register_histogram!(
         "scmscx",
@@ -1175,28 +1174,14 @@ async fn store_chkblob(
         common::telemetry::size_buckets(),
         kind = "chkblob"
     )
-    .observe(compressed.len() as f64);
+    .observe(encoded.len() as f64);
 
     if !config.backblaze_disabled {
-        upload_chkblob_to_b2(
-            config,
-            client,
-            b2_auth,
-            &map.chkblob_hash,
-            compressed.clone(),
-        )
-        .await?;
+        upload_chkblob_to_b2(config, client, b2_auth, &encoded).await?;
     }
 
     // GSFS is a cache: B2 already has the bytes, so a miss here is not fatal.
-    if let Err(e) = common::gsfs::gsfs_put_chkblob(
-        client,
-        &config.gsfsfe_endpoint,
-        &map.chkblob_hash,
-        compressed,
-    )
-    .await
-    {
+    if let Err(e) = common::gsfs::gsfs_put_chkblob(client, &config.gsfsfe_endpoint, encoded).await {
         warn!(
             chkblob_hash = %map.chkblob_hash,
             error = %e,
@@ -1207,56 +1192,14 @@ async fn store_chkblob(
     Ok(())
 }
 
-/// Verify `chk` against the hash it is stored under, compress it the way
-/// `bwcommon::denorm` does for Postgres, then decode the result and verify it
-/// again before handing it back.
-///
-/// The verification matters because the hash is the storage key: uploading
-/// bytes that hash differently would put a wrong object at a content address,
-/// in the store that is about to become the only copy. Checking the decoded
-/// output, not just the input, proves the exact bytes being uploaded can be
-/// read back the way readers will read them (decompressed to the `length`
-/// Postgres records) and still hash to their key.
-fn encode_chkblob(chk: &[u8], expected_sha256: &str) -> Result<Vec<u8>> {
-    let actual = sha256_hex(chk);
-    anyhow::ensure!(
-        actual == expected_sha256,
-        "extracted chk hashes to {actual}, but the map's chkblob is {expected_sha256}"
-    );
-    let compressed = zstd::bulk::compress(chk, 15)?;
-    verify_chkblob(&compressed, chk.len(), expected_sha256)?;
-    Ok(compressed)
-}
-
-/// Decode a stored chkblob as a reader would and check it hashes to its key.
-fn verify_chkblob(compressed: &[u8], length: usize, expected_sha256: &str) -> Result<()> {
-    let decoded =
-        zstd::bulk::decompress(compressed, length).context("compressed chkblob does not decode")?;
-    anyhow::ensure!(
-        decoded.len() == length,
-        "compressed chkblob decodes to {} bytes, expected {length}",
-        decoded.len()
-    );
-    let actual = sha256_hex(&decoded);
-    anyhow::ensure!(
-        actual == expected_sha256,
-        "compressed chkblob decodes to bytes hashing to {actual}, expected {expected_sha256}"
-    );
-    Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes))
-}
-
 async fn upload_chkblob_to_b2(
     config: &Config,
     client: &reqwest::Client,
     b2_auth: &Mutex<B2Auth>,
-    chkblob_hash: &str,
-    data: Vec<u8>,
+    chkblob: &EncodedChkblob,
 ) -> Result<()> {
+    let chkblob_hash = &chkblob.hash().to_string();
+    let data = chkblob.as_bytes().to_vec();
     let sha1 = {
         use sha1::Digest;
         format!("{:x}", sha1::Sha1::digest(&data))
@@ -1312,8 +1255,13 @@ async fn download_from_b2_and_upload_to_gsfs(
         "Downloading mapblob from Backblaze B2"
     );
 
-    let download_result =
-        b2_download_file_by_name(client, &api_info, MAPBLOB_BUCKET_NAME, &map.mapblob_hash).await;
+    let download_result = b2_download_file_by_name(
+        client,
+        &api_info,
+        MAPBLOB_BUCKET_NAME,
+        &map.mapblob_hash.to_string(),
+    )
+    .await;
 
     let mut stream = match download_result {
         Ok(stream) => stream,
@@ -1325,8 +1273,13 @@ async fn download_from_b2_and_upload_to_gsfs(
             );
             b2_auth.lock().await.invalidate();
             let api_info = get_or_refresh_b2_auth(config, client, b2_auth).await?;
-            b2_download_file_by_name(client, &api_info, MAPBLOB_BUCKET_NAME, &map.mapblob_hash)
-                .await?
+            b2_download_file_by_name(
+                client,
+                &api_info,
+                MAPBLOB_BUCKET_NAME,
+                &map.mapblob_hash.to_string(),
+            )
+            .await?
         }
         Err(e) => return Err(e.into()),
     };
@@ -1355,8 +1308,8 @@ async fn download_from_b2_and_upload_to_gsfs(
     if let Err(e) = common::gsfs::gsfs_put_mapblob_file(
         client,
         &config.gsfsfe_endpoint,
-        &map.mapblob_hash,
-        dest_path.to_string(),
+        map.mapblob_hash,
+        dest_path.to_owned(),
     )
     .await
     {
@@ -1373,60 +1326,6 @@ async fn download_from_b2_and_upload_to_gsfs(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encode_chkblob_matches_the_postgres_encoding() {
-        let chk = b"VER \x02\x00\x00\x00\xcd\x00".repeat(100);
-        let hash = sha256_hex(&chk);
-
-        let encoded = encode_chkblob(&chk, &hash).unwrap();
-
-        // Same bytes bwcommon::denorm writes to chkblob.data, and they round-trip
-        // with the length Postgres keeps alongside them.
-        assert_eq!(encoded, zstd::bulk::compress(&chk, 15).unwrap());
-        assert_eq!(zstd::bulk::decompress(&encoded, chk.len()).unwrap(), chk);
-    }
-
-    #[test]
-    fn verify_chkblob_rejects_a_blob_that_decodes_to_other_bytes() {
-        let chk = b"the real chk".to_vec();
-        let other = b"not the chk!".to_vec();
-        assert_eq!(chk.len(), other.len());
-        let err = verify_chkblob(
-            &zstd::bulk::compress(&other, 15).unwrap(),
-            chk.len(),
-            &sha256_hex(&chk),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains(&sha256_hex(&chk)), "{err}");
-    }
-
-    #[test]
-    fn verify_chkblob_rejects_a_wrong_length_or_garbage() {
-        let chk = b"some chk bytes".repeat(10);
-        let hash = sha256_hex(&chk);
-        let compressed = zstd::bulk::compress(&chk, 15).unwrap();
-
-        verify_chkblob(&compressed, chk.len(), &hash).unwrap();
-        // Decodes short of the recorded length.
-        assert!(verify_chkblob(&compressed, chk.len() + 1, &hash).is_err());
-        // Capacity too small to hold the output.
-        assert!(verify_chkblob(&compressed, chk.len() - 1, &hash).is_err());
-        // Not a zstd frame at all.
-        assert!(verify_chkblob(&chk, chk.len(), &hash).is_err());
-    }
-
-    #[test]
-    fn encode_chkblob_refuses_a_hash_mismatch() {
-        let err = encode_chkblob(b"some chk", &"0".repeat(64))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains(&"0".repeat(64)),
-            "error should name the expected hash: {err}"
-        );
-    }
 
     #[test]
     fn raw_bytes_tracker_refunds_on_drop_and_keeps_a_peak() {
