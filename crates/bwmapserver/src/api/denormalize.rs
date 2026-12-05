@@ -7,10 +7,13 @@
 //! [`process_iter_async_concurrent`] with a bounded number of in-flight futures
 //! rather than spawning one per row.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use axum::extract::{Extension, Path};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use backblaze::Backblaze;
 use futures_util::FutureExt;
 use tracing::info;
 
@@ -20,6 +23,7 @@ use crate::webutil::{MaybeUser, Pool, PoolExt};
 pub(crate) async fn denormalize(
     user: MaybeUser,
     Extension(pool): Extension<Pool>,
+    Extension(backblaze): Extension<Arc<dyn Backblaze>>,
     Path((map_id,)): Path<(String,)>,
 ) -> Result<Response, bwcommon::MyError> {
     if !access::is_admin(user.session()) {
@@ -31,7 +35,7 @@ pub(crate) async fn denormalize(
     let mut con = pool.acquire().await?;
     let mut tx = con.transaction().await?;
 
-    bwcommon::denormalize_map_tx(map_id, &mut tx).await?;
+    bwcommon::denormalize_map_tx(map_id, &mut tx, backblaze.as_ref()).await?;
 
     tx.commit().await?;
 
@@ -41,6 +45,7 @@ pub(crate) async fn denormalize(
 pub(crate) async fn denormalize_all(
     user: MaybeUser,
     Extension(pool): Extension<Pool>,
+    Extension(backblaze): Extension<Arc<dyn Backblaze>>,
 ) -> Result<Response, bwcommon::MyError> {
     if !access::is_admin(user.session()) {
         return Ok(StatusCode::NOT_FOUND.into_response());
@@ -63,7 +68,7 @@ pub(crate) async fn denormalize_all(
         |(): (), map_id: &i64| async {
             let mut con = pool.acquire().await?;
             let mut tx = con.transaction().await?;
-            bwcommon::denormalize_map_tx(*map_id, &mut tx).await?;
+            bwcommon::denormalize_map_tx(*map_id, &mut tx, backblaze.as_ref()).await?;
             tx.commit().await?;
             anyhow::Ok(())
         },

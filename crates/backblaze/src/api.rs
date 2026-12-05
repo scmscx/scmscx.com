@@ -101,7 +101,7 @@ pub async fn b2_authorize_account(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[allow(non_snake_case)]
 pub struct B2GetUploadUrl {
     pub bucketId: String,
@@ -221,6 +221,95 @@ where
 
     match response.status() {
         StatusCode::OK => Ok(()),
+        _ => Err(response
+            .json::<B2ErrorBody>()
+            .await
+            .map_err(Network)?
+            .into()),
+    }
+}
+
+/// Whether a file exists, by name, without downloading it: a `HEAD` on the
+/// download URL. Needs only the `readFiles` capability, unlike
+/// `b2_list_file_names`, which needs `listFiles`.
+///
+/// A `HEAD` response has no body, so B2's error code is unavailable: a failure
+/// is reported with its status and an `unknown` code (`service_unavailable`
+/// for a 503).
+pub async fn b2_file_exists_by_name(
+    client: &Client,
+    api_info: &B2AuthorizeAccount,
+    bucket_name: &str,
+    file_name: &str,
+) -> Result<bool, B2Error> {
+    let response = client
+        .head(format!(
+            "{}/file/{}/{}",
+            api_info.downloadUrl, bucket_name, file_name
+        ))
+        .header("Authorization", &api_info.authorizationToken)
+        .send()
+        .await
+        .map_err(Network)?;
+
+    let status = response.status();
+    match status {
+        StatusCode::OK => Ok(true),
+        StatusCode::NOT_FOUND => Ok(false),
+        _ => Err(B2ErrorBody {
+            status: status.as_u16() as usize,
+            code: match status {
+                StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+                _ => "unknown",
+            }
+            .to_string(),
+            message: format!("HEAD {file_name} returned {status}"),
+        }
+        .into()),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[allow(non_snake_case)]
+pub struct B2FileName {
+    pub fileName: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[allow(non_snake_case)]
+pub struct B2ListFileNames {
+    pub files: Vec<B2FileName>,
+    /// Pass back as `start_file_name` to get the next page; `None` on the last.
+    pub nextFileName: Option<String>,
+}
+
+/// One page of the file names in a bucket, in name order, starting at
+/// `start_file_name` (inclusive). B2 caps a page at 10,000 names.
+pub async fn b2_list_file_names(
+    client: &Client,
+    api_info: &B2AuthorizeAccount,
+    bucket_id: &str,
+    start_file_name: Option<&str>,
+    max_file_count: usize,
+) -> Result<B2ListFileNames, B2Error> {
+    let response = client
+        .post(format!("{}/b2api/v2/b2_list_file_names", api_info.apiUrl))
+        .header("Authorization", &api_info.authorizationToken)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(
+            serde_json::json!({
+                "bucketId": bucket_id,
+                "startFileName": start_file_name,
+                "maxFileCount": max_file_count,
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .map_err(Network)?;
+
+    match response.status() {
+        StatusCode::OK => Ok(response.json::<B2ListFileNames>().await.map_err(Network)?),
         _ => Err(response
             .json::<B2ErrorBody>()
             .await

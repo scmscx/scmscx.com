@@ -30,6 +30,7 @@ pub(crate) struct UploadQuery {
 pub async fn upload_map(
     Query(query): Query<UploadQuery>,
     Extension(pool): Extension<Pool>,
+    Extension(backblaze): Extension<std::sync::Arc<dyn backblaze::Backblaze>>,
     user: MaybeUser,
     body: Body,
 ) -> Result<Response, MyError> {
@@ -146,6 +147,7 @@ pub async fn upload_map(
         new_tags,
         pool,
         Some(query.last_modified / 1000),
+        backblaze.as_ref(),
     )
     .await?;
 

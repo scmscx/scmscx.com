@@ -1,5 +1,4 @@
 use bwmap::ParsedChk;
-use sha1::digest;
 
 pub const SEED_MAP_ID: u8 = 97;
 
@@ -60,15 +59,6 @@ pub(crate) fn scenario_and_description(parsed_chk: &ParsedChk) -> (String, Strin
     };
 
     (scenario, description)
-}
-
-pub fn finalize_hash_of_hasher<D: digest::Digest + digest::FixedOutput>(hasher: D) -> String
-where
-    <D as digest::OutputSizeUser>::OutputSize: std::ops::Add,
-    <<D as digest::OutputSizeUser>::OutputSize as std::ops::Add>::Output:
-        digest::generic_array::ArrayLength<u8>,
-{
-    format!("{:x}", hasher.finalize())
 }
 
 #[cfg(test)]
@@ -156,30 +146,5 @@ mod tests {
             Some(v) => std::env::set_var("DEV_MODE", v),
             None => std::env::remove_var("DEV_MODE"),
         }
-    }
-
-    #[test]
-    fn finalize_hash_of_hasher_formats_lowercase_hex_digest() {
-        use sha2::{Digest, Sha256};
-
-        // The known SHA-256 of the empty input, as lowercase hex — pins that the
-        // function returns the real digest (not an empty/placeholder string).
-        let mut hasher = Sha256::new();
-        hasher.update(b"");
-        assert_eq!(
-            finalize_hash_of_hasher(hasher),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        );
-
-        // A different input hashes to a different 64-char hex string.
-        let mut hasher = Sha256::new();
-        hasher.update(b"scmscx.com");
-        let digest = finalize_hash_of_hasher(hasher);
-        assert_eq!(digest.len(), 64, "sha-256 hex is 64 chars");
-        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(
-            digest, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "a non-empty input must not collide with the empty digest"
-        );
     }
 }

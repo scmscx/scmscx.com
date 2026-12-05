@@ -13,6 +13,9 @@ services:
     volumes:
       - /starcraft:/starcraft
       - /tmp/bwrender-runtime:/run/user/0
+      # Backblaze stand-in, shared with scmscx so the renderer can read what
+      # the upload pumper stores.
+      - /tmp/scmscx.com/backblaze:/backblaze
     environment:
       LIBGL_ALWAYS_SOFTWARE: "1"
       XDG_RUNTIME_DIR: /run/user/0
@@ -25,7 +28,7 @@ services:
       DB_DATABASE: bounding.net
       DB_PASSWORD: anotverysecurepassword
       GSFSFE_ENDPOINT: "http://127.0.0.1:42069"
-      BACKBLAZE_DISABLED: "true"
+      BACKBLAZE_LOCAL_DIR: /backblaze
       PROMETHEUS_ENDPOINT: "0.0.0.0:9102"
       SC_DATA_PATH: /starcraft
       RENDER_SKIN: classic
@@ -44,6 +47,7 @@ services:
       - "8080:8080"
     volumes:
       - /tmp/scmscx.com/pending:/app/pending
+      - /tmp/scmscx.com/backblaze:/backblaze
     environment:
       DEV_MODE: "true"
       RUST_LOG: info,tarpc=warn
@@ -53,6 +57,6 @@ services:
       DB_DATABASE: bounding.net
       DB_PASSWORD: anotverysecurepassword
       PROMETHEUS_ENDPOINT: "0.0.0.0:9101"
-      BACKBLAZE_DISABLED: "true"
+      BACKBLAZE_LOCAL_DIR: /backblaze
       GSFSFE_ENDPOINT: "http://127.0.0.1:42069"
       SCMSCX_RENDER: "true"
