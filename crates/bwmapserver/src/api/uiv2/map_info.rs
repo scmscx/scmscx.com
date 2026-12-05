@@ -35,7 +35,7 @@ pub async fn map_info(
         let row = con
             .query_one(
                 "select
-                    length,
+                    chkblob.hash as chkblob_hash,
                     ver,
                     data,
                     map.chkblob,
@@ -68,17 +68,9 @@ pub async fn map_info(
         // chk-derived field below already copes with a section it cannot parse,
         // so an empty chk degrades the response to nulls and zeros rather than
         // needing a second code path.
-        let chk_bytes = match (
-            row.try_get::<_, Option<i64>>("length")?,
-            row.try_get::<_, Option<i64>>("ver")?,
-            row.try_get::<_, Option<Vec<u8>>>("data")?,
-        ) {
-            (Some(length), Some(ver), Some(data)) => {
-                bwcommon::ensure!(ver == 1);
-                zstd::bulk::decompress(data.as_slice(), length as usize)?
-            }
-            _ => Vec::new(),
-        };
+        let chk_bytes = crate::db::decode_chkblob_row(&row)
+            .await?
+            .map_or_default(bwblob::Chkblob::into_bytes);
         let length = chk_bytes.len();
 
         (

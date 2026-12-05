@@ -1,23 +1,22 @@
 use crate::webutil::PoolExt;
 use anyhow::Result;
 use bb8_postgres::tokio_postgres::IsolationLevel;
+use bwblob::{Chkblob, EncodedChkblob, MapblobHash};
 use bwmap::ParsedChk;
 use rand::Rng;
-use sha1::Digest;
 use std::fmt::Display;
 use std::time::Duration;
 use tracing::{error, warn};
 
 /// A parsed + validated map, ready to be staged for delivery and inserted.
 pub(crate) struct ParsedMap {
-    chk_blob: Vec<u8>,
-    chk_blob_hash: String,
+    chk: Chkblob,
     pub(crate) insert: Option<MapInsert>,
 }
 
 pub(crate) struct MapInsert {
     scenario_name: String,
-    chk_blob_compressed: Vec<u8>,
+    encoded: EncodedChkblob,
 }
 
 /// Extract and validate a map's CHK from its MPQ. Returns an error if the file
@@ -28,20 +27,14 @@ pub(crate) async fn parse_map(mpq_path: String) -> Result<ParsedMap> {
 }
 
 fn parse_map_blocking(mpq_path: &str) -> Result<ParsedMap> {
-    let chk_blob = bwmpq::get_chk_from_mpq_filename(mpq_path)?;
-    let parsed_chk = ParsedChk::from_bytes(chk_blob.as_slice());
-
-    let chk_blob_hash = {
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&chk_blob);
-        format!("{:x}", hasher.finalize())
-    };
+    let chk = bwmpq::extract_chkblob(std::path::Path::new(mpq_path))?;
+    let parsed_chk = ParsedChk::from_bytes(chk.as_bytes());
 
     let Ok(sprp_section) = &parsed_chk.sprp else {
         return Err(parsed_chk.sprp.unwrap_err());
     };
 
-    match chk_blob_hash.as_str() {
+    match chk.hash().to_string().as_str() {
         "15abadff92e85d0b7d25dd42dd80b149d78ac84bb8c3ec049de49d822e670135"
         | "f1cb1f46b6f6b45fdd8dfa683b17ade1717025e86d96395313fa9859aa36ab2d"
         | "424926781a5d1a679ebf90343c876acc70f6b5697c2093f591acbc3ff5ecc997"
@@ -56,11 +49,7 @@ fn parse_map_blocking(mpq_path: &str) -> Result<ParsedMap> {
         | "ebeffd8f677b345289667d2700c92c6d69795bd1c1c3aa52d8287a542a72ad7b"
         | "6c81a80495be17f3fbbb06569973a167f1caf20daa777ae4db51990bc8a8df43"
         | "e8839041d71d6588e67303d4ec156a421c611e155cd61afef3a6a48cec635137" => {
-            return Ok(ParsedMap {
-                chk_blob,
-                chk_blob_hash,
-                insert: None,
-            });
+            return Ok(ParsedMap { chk, insert: None });
         }
         _ => {}
     }
@@ -72,15 +61,13 @@ fn parse_map_blocking(mpq_path: &str) -> Result<ParsedMap> {
             .as_str(),
     );
 
-    // compress chk
-    let chk_blob_compressed = zstd::bulk::compress(chk_blob.as_slice(), 15)?;
+    let encoded = chk.encode()?;
 
     Ok(ParsedMap {
-        chk_blob,
-        chk_blob_hash,
+        chk,
         insert: Some(MapInsert {
             scenario_name,
-            chk_blob_compressed,
+            encoded,
         }),
     })
 }
@@ -91,7 +78,7 @@ fn parse_map_blocking(mpq_path: &str) -> Result<ParsedMap> {
 pub(crate) async fn insert_parsed_map(
     parsed: ParsedMap,
     filename: &str,
-    mpq_blob_hash: &str,
+    mpq_blob_hash: MapblobHash,
     mpq_blob_len: usize,
     user_id: i64,
     playlist_id: i64,
@@ -104,10 +91,11 @@ pub(crate) async fn insert_parsed_map(
     let insert = parsed.insert.expect("should never happen");
 
     let filename = filename.to_string();
-    let chk_blob = parsed.chk_blob;
-    let chk_blob_hash = parsed.chk_blob_hash;
+    let chk = parsed.chk;
+    let chk_blob_hash = chk.hash().to_string();
+    let mpq_blob_hash = mpq_blob_hash.to_string();
     let scenario_name = insert.scenario_name;
-    let chk_blob_compressed = insert.chk_blob_compressed;
+    let encoded = insert.encoded;
 
     // get now time:
     let time_since_epoch = std::time::SystemTime::now()
@@ -128,7 +116,7 @@ pub(crate) async fn insert_parsed_map(
         // using xmax it can be done.
 
         tx.execute("INSERT INTO chkblob (hash, ver, length, data) VALUES ($1, 1, $2, $3) ON CONFLICT DO NOTHING RETURNING Cast((xmax = 0) as boolean) AS inserted",
-        &[&chk_blob_hash, &(chk_blob.len() as i64), &chk_blob_compressed]).await?;
+        &[&chk_blob_hash, &(chk.len() as i64), &encoded.as_bytes()]).await?;
 
         let map_was_inserted = tx.execute("
         INSERT INTO map (uploaded_by, uploaded_time, denorm_scenario, chkblob, mapblob2, mapblob_size)

@@ -73,10 +73,10 @@ pub async fn upload_map(
         file.flush().await?;
     }
 
-    let sha256hash = format!("{:x}", sha256hasher.finalize());
+    let sha256hash = bwblob::MapblobHash::from_bytes(sha256hasher.finalize().into());
     let sha1hash = format!("{:x}", sha1hasher.finalize());
 
-    bwcommon::ensure!(sha256hash == query.sha256);
+    bwcommon::ensure!(sha256hash.to_string() == query.sha256);
     bwcommon::ensure!(total_file_size == query.length);
 
     // Parse + validate the map up front so we reject garbage early
@@ -139,7 +139,7 @@ pub async fn upload_map(
     let map_id = insert_parsed_map(
         parsed,
         query.filename.as_str(),
-        sha256hash.as_str(),
+        sha256hash,
         total_file_size,
         user_id,
         playlist_id,

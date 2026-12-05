@@ -1,0 +1,13 @@
+[package]
+name = "bwblob"
+version = "0.1.0"
+edition = "2024"
+description = "Typed buffers for mapblobs and chkblobs, so the bytes can never be confused"
+
+[dependencies]
+sha2 = "0.10.9"
+zstd = "0.13.3"
+thiserror = "2.0.16"
+
+[lints]
+workspace = true

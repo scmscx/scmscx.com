@@ -13,6 +13,7 @@ chkdraft-bindings = { path = "../chkdraft-bindings" }
 common = { path = "../common" }
 backblaze = { path = "../backblaze" }
 bwmpq = { path = "../bwmpq" }
+bwblob = { path = "../bwblob" }
 
 # Async runtime
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "full"] }
@@ -44,11 +45,8 @@ image = { version = "0.25.6", default-features = false, features = ["png"] }
 uuid = { version = "1.18.0", features = ["v4"] }
 futures-util = "0.3.31"
 
-# Chkblob upload to B2: sha256 to verify the extracted chk against its key,
-# zstd to match the Postgres `chkblob.data` encoding, sha1 for B2's content check.
+# Chkblob upload to B2: sha1 for B2's content check.
 sha1 = "0.10.6"
-sha2 = "0.10.9"
-zstd = "0.13.3"
 async-channel = "2.5.0"
 
 [dev-dependencies]

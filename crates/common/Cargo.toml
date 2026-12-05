@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+bwblob = { path = "../bwblob" }
 
 anyhow = "1.0.99"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["registry", "env-filter", "tracing-log"] }
 #console-subscriber = "*"
 sha2 = "0.10.9"
-uuid = { version = "1.18.0", features = ["v4"] }
 futures-util = "0.3.31"
 futures = "0.3.31"
 bytes = "1.10.1"

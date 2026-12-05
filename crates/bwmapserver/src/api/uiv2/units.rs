@@ -80,7 +80,7 @@ pub async fn units(
         let con = pool.acquire().await?;
         let Some(row) = con
             .query_opt(
-                "select length, ver, data, spoiler_unit_names, blackholed
+                "select chkblob.hash as chkblob_hash, ver, data, spoiler_unit_names, blackholed
                 from map
                 -- LEFT, not inner: an unprocessed map has no chkblob yet and
                 -- should report no units, not 404 as though it did not exist.
@@ -100,17 +100,9 @@ pub async fn units(
 
         // NULL together until the map has been processed; an empty chk parses
         // to no unit section, so the handler answers with an empty list.
-        let chk = match (
-            row.try_get::<_, Option<i64>>("length")?,
-            row.try_get::<_, Option<i64>>("ver")?,
-            row.try_get::<_, Option<Vec<u8>>>("data")?,
-        ) {
-            (Some(length), Some(ver), Some(data)) => {
-                bwcommon::ensure!(ver == 1);
-                zstd::bulk::decompress(data.as_slice(), length as usize)?
-            }
-            _ => Vec::new(),
-        };
+        let chk = crate::db::decode_chkblob_row(&row)
+            .await?
+            .map_or_default(bwblob::Chkblob::into_bytes);
         (chk, row.try_get::<_, bool>("spoiler_unit_names")?)
     };
 

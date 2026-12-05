@@ -390,6 +390,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46c5e41b57b8bba42a04676d81cb89e9ee8e859a1a66f80a5a72e1cb76b34d43"
 
 [[package]]
+name = "bwblob"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "thiserror 2.0.16",
+ "zstd",
+]
+
+[[package]]
 name = "bwcommon"
 version = "0.1.0"
 dependencies = [
@@ -397,6 +406,7 @@ dependencies = [
  "axum",
  "backblaze",
  "bb8-postgres",
+ "bwblob",
  "bwmap",
  "bwminimaprender",
  "bwmpq",
@@ -413,12 +423,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tracing",
  "uuid",
  "walkdir",
- "zstd",
 ]
 
 [[package]]
@@ -455,6 +463,7 @@ name = "bwmpq"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bwblob",
  "futures-util",
  "lazy_static",
  "reqwest",
@@ -474,6 +483,7 @@ dependencies = [
  "async-channel",
  "backblaze",
  "bb8-postgres",
+ "bwblob",
  "bwmpq",
  "chkdraft-bindings",
  "common",
@@ -483,14 +493,12 @@ dependencies = [
  "prometheus-client",
  "reqwest",
  "sha1",
- "sha2",
  "tokio",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
  "uuid",
  "webp",
- "zstd",
 ]
 
 [[package]]
@@ -612,6 +620,7 @@ dependencies = [
  "async-stream",
  "axum",
  "bb8-postgres",
+ "bwblob",
  "bytes",
  "futures",
  "futures-util",
@@ -624,7 +633,6 @@ dependencies = [
  "tokio-metrics",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -2431,6 +2439,7 @@ dependencies = [
  "backblaze",
  "base64",
  "bb8-postgres",
+ "bwblob",
  "bwcommon",
  "bwmap",
  "bwmpq",
@@ -2462,7 +2471,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "walkdir",
- "zstd",
 ]
 
 [[package]]

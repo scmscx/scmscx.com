@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 stormlib-bindings = { path = "../stormlib-bindings" }
+bwblob = { path = "../bwblob" }
 
 anyhow = { version = "1.0.99", features = ["backtrace"] }
 scopeguard = "1.2.0"

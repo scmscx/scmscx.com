@@ -24,7 +24,7 @@ async fn visible_chkblob(
     pool: &Pool,
     map_id: i64,
     user: Option<&UserSession>,
-) -> Result<Option<Vec<u8>>, MyError> {
+) -> Result<Option<bwblob::Chkblob>, MyError> {
     let chkhash = {
         let con = pool.acquire().await?;
         let Some(row) = con
@@ -57,7 +57,7 @@ pub async fn get_chk_strings(
     let Some(chkblob) = visible_chkblob(&pool, map_id, user.session()).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let parsed_chk = ParsedChk::from_bytes(chkblob.as_slice());
+    let parsed_chk = ParsedChk::from_bytes(chkblob.as_bytes());
 
     let refs = parsed_chk.get_all_string_references()?;
 
@@ -85,7 +85,7 @@ pub async fn get_chk_riff_chunks(
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
 
-    let raw_chunks = bwmap::parse_riff(chkblob.as_slice());
+    let raw_chunks = bwmap::parse_riff(chkblob.as_bytes());
 
     Ok(Json(raw_chunks).into_response())
 }
@@ -100,7 +100,7 @@ pub async fn get_chk_json(
     let Some(chkblob) = visible_chkblob(&pool, map_id, user.session()).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let parsed_chk = ParsedChk::from_bytes(chkblob.as_slice());
+    let parsed_chk = ParsedChk::from_bytes(chkblob.as_bytes());
 
     Ok(Json(parsed_chk).into_response())
 }
@@ -115,7 +115,7 @@ pub async fn get_chk_trig_json(
     let Some(chkblob) = visible_chkblob(&pool, map_id, user.session()).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let parsed_chk = ParsedChk::from_bytes(chkblob.as_slice());
+    let parsed_chk = ParsedChk::from_bytes(chkblob.as_bytes());
 
     let trigs = bwmap::parse_triggers(&parsed_chk);
 
@@ -132,7 +132,7 @@ pub async fn get_chk_mbrf_json(
     let Some(chkblob) = visible_chkblob(&pool, map_id, user.session()).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let parsed_chk = ParsedChk::from_bytes(chkblob.as_slice());
+    let parsed_chk = ParsedChk::from_bytes(chkblob.as_bytes());
 
     let trigs = bwmap::parse_mission_briefing(&parsed_chk);
 
@@ -149,7 +149,7 @@ pub async fn get_eups(
     let Some(chkblob) = visible_chkblob(&pool, map_id, user.session()).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let parsed_chk = ParsedChk::from_bytes(chkblob.as_slice());
+    let parsed_chk = ParsedChk::from_bytes(chkblob.as_bytes());
 
     if let Ok(unit_section) = parsed_chk.unit {
         let eups: Vec<_> = unit_section
@@ -183,7 +183,7 @@ pub async fn download_chk(
 
     Ok((
         [(header::CONTENT_TYPE, "application/octet-stream")],
-        chkblob,
+        chkblob.into_bytes(),
     )
         .into_response())
 }
@@ -206,10 +206,10 @@ pub async fn get_map_img(
         return Ok((status, [(header::CACHE_CONTROL, "no-cache")]).into_response());
     }
 
-    if let Ok(endpoint) = std::env::var("GSFSFE_ENDPOINT") {
+    if let (Ok(endpoint), Ok(hash)) = (std::env::var("GSFSFE_ENDPOINT"), chk_hash.parse()) {
         match tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            gsfs_get_map_image(&reqwest_client, &endpoint, chk_hash.as_str()),
+            gsfs_get_map_image(&reqwest_client, &endpoint, hash),
         )
         .await
         {

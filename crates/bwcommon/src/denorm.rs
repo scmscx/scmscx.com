@@ -3,6 +3,7 @@ use anyhow::Result;
 use backblaze::api::b2_authorize_account;
 use backblaze::api::b2_download_file_by_name;
 use bb8_postgres::tokio_postgres::Transaction;
+use bwblob::{ChkblobHash, MapblobHash};
 use bwmap::ParsedChk;
 use reqwest::Client;
 use tokio::io::AsyncWriteExt;
@@ -450,14 +451,15 @@ pub async fn denormalize_map_tx(map_id: i64, tx: &mut Transaction<'_>) -> Result
         .await?
         .try_get(0)?;
 
-    let chk_hash = if let Some(chk_hash) = chk_hash {
-        chk_hash
+    let chk_hash: ChkblobHash = if let Some(chk_hash) = chk_hash {
+        chk_hash.parse()?
     } else {
         // hash didn't exist in db, download the map, try to extract it, and so on.
-        let mapblob_hash: String = tx
+        let mapblob_hash: MapblobHash = tx
             .query_one("select mapblob2 from map where map.id = $1", &[&map_id])
             .await?
-            .try_get(0)?;
+            .try_get::<_, String>(0)?
+            .parse()?;
 
         const MAPBLOB_BUCKET_NAME: &str = "seventyseven-mapblob";
         let client = Client::new();
@@ -473,7 +475,7 @@ pub async fn denormalize_map_tx(map_id: i64, tx: &mut Transaction<'_>) -> Result
             &client,
             &api_info,
             MAPBLOB_BUCKET_NAME,
-            mapblob_hash.as_str(),
+            &mapblob_hash.to_string(),
         )
         .await?;
 
@@ -490,52 +492,48 @@ pub async fn denormalize_map_tx(map_id: i64, tx: &mut Transaction<'_>) -> Result
 
         drop(file);
 
-        let chk_blob = bwmpq::get_chk_from_mpq_filename(tmp_filename)?;
-
-        let chk_blob_hash = {
-            use sha2::Digest;
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(&chk_blob);
-            format!("{:x}", hasher.finalize())
-        };
-
-        let chk_blob_compressed = zstd::bulk::compress(chk_blob.as_slice(), 15)?;
-
+        let (chk, encoded) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let chk = bwmpq::extract_chkblob(std::path::Path::new(&tmp_filename))?;
+            let encoded = chk.encode()?;
+            Ok((chk, encoded))
+        })
+        .await??;
         tx.execute("INSERT INTO chkblob (hash, ver, length, data) VALUES ($1, 1, $2, $3) ON CONFLICT DO NOTHING RETURNING Cast((xmax = 0) as boolean) AS inserted",
-    &[&chk_blob_hash, &(chk_blob.len() as i64), &chk_blob_compressed]).await?;
+    &[&chk.hash().to_string(), &(chk.len() as i64), &encoded.as_bytes()]).await?;
 
         tx.execute(
             "update map set chkblob = $1 where map.id = $2",
-            &[&chk_blob_hash, &map_id],
+            &[&chk.hash().to_string(), &map_id],
         )
         .await?;
 
-        chk_blob_hash
+        chk.hash()
     };
 
     let chk_blob = {
         let row = tx
             .query_one(
                 "
-            select length, ver, data
+            select ver, data
             from chkblob
             where hash = $1",
-                &[&chk_hash],
+                &[&chk_hash.to_string()],
             )
             .await?;
 
-        let length = row.try_get::<_, i64>("length")? as usize;
         let ver = row.try_get::<_, i64>("ver")?;
         let data = row.try_get::<_, Vec<u8>>("data")?;
 
         anyhow::ensure!(ver == 1);
-        zstd::bulk::decompress(data.as_slice(), length)?
+        let encoded = bwblob::EncodedChkblob::from_stored(data, chk_hash);
+        tokio::task::spawn_blocking(move || encoded.decode()).await??
     };
 
-    let parsed_chk = ParsedChk::from_bytes(chk_blob.as_slice());
+    let parsed_chk = ParsedChk::from_bytes(chk_blob.as_bytes());
 
-    update_chkdenorm(tx, chk_hash.as_str(), &parsed_chk).await?;
-    update_minimap(tx, chk_hash.as_str(), &parsed_chk).await?;
+    let chk_hash = chk_hash.to_string();
+    update_chkdenorm(tx, &chk_hash, &parsed_chk).await?;
+    update_minimap(tx, &chk_hash, &parsed_chk).await?;
     update_strings(tx, map_id, &parsed_chk).await?;
     // update_strings3(tx, map_id, &parsed_chunks).await?;
     //update_strings5(tx, map_id, &parsed_chunks).await?;

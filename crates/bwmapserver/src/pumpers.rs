@@ -59,13 +59,12 @@ pub async fn start_gsfs_pumper(client: reqwest::Client) -> Result<()> {
 
                 info!("attempting to upload mapblob to gsfs: {mapblob_hash}");
 
-                match common::gsfs::gsfs_put_mapblob_file(
-                    &client,
-                    &endpoint,
-                    &mapblob_hash,
-                    entry.path(),
-                )
-                .await
+                let Ok(hash) = mapblob_hash.parse() else {
+                    error!("pending gsfs file is not named by a mapblob hash: {mapblob_hash:?}");
+                    continue;
+                };
+                match common::gsfs::gsfs_put_mapblob_file(&client, &endpoint, hash, entry.path())
+                    .await
                 {
                     Ok(()) => {
                         register_counter!(
