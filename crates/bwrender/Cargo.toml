@@ -12,8 +12,8 @@ path = "src/main.rs"
 chkdraft-bindings = { path = "../chkdraft-bindings" }
 common = { path = "../common" }
 backblaze = { path = "../backblaze" }
-bwmpq = { path = "../bwmpq" }
 bwblob = { path = "../bwblob" }
+bwmpq = { path = "../bwmpq" }
 
 # Async runtime
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "full"] }
@@ -44,9 +44,6 @@ image = { version = "0.25.6", default-features = false, features = ["png"] }
 # Utilities
 uuid = { version = "1.18.0", features = ["v4"] }
 futures-util = "0.3.31"
-
-# Chkblob upload to B2: sha1 for B2's content check.
-sha1 = "0.10.6"
 async-channel = "2.5.0"
 
 [dev-dependencies]

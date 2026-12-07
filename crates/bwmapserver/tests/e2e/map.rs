@@ -11,10 +11,10 @@
 //! rate limiting. The download is memoized for the whole test-binary run (see
 //! [`sample_map`]), so the network is hit once, not per test.
 //!
-//! Note we can't round-trip the *download* (`GET /api/maps/{hash}`): that streams
-//! from gsfs/Backblaze, which are off in the harness (upload only stages the blob
-//! to a local `./pending/` dir). So "viewing" here means the metadata endpoints,
-//! not fetching the map bytes back.
+//! GSFS is off in the harness and Backblaze is a local directory
+//! (`BACKBLAZE_LOCAL_DIR`), so an upload is staged under `./pending/`, the
+//! Backblaze pumper ships it to that directory, and `GET /api/maps/{hash}` serves
+//! it back from there: the same code path production uses, minus the network.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -877,10 +877,10 @@ async fn map_upload_and_view() {
     assert_eq!(replays, serde_json::json!([]), "a fresh map has no replays");
 }
 
-/// After a successful upload the raw map is staged under `./pending/` — one blob
-/// per delivery backend, named by hash — for the out-of-process pumpers to ship to
-/// gsfs/Backblaze. Assert both land in the right place, correctly named, with the
-/// exact bytes we uploaded.
+/// After a successful upload the raw map is staged under `./pending/` for the
+/// pumpers. GSFS is off, so its copy stays put, named by hash; the Backblaze
+/// pumper ships its copy to the (local) store. Assert both end up where they
+/// should with the exact bytes we uploaded.
 #[tokio::test]
 async fn upload_stages_blob_by_hash_for_delivery() {
     let h = Harness::start().await;
@@ -901,33 +901,20 @@ async fn upload_stages_blob_by_hash_for_delivery() {
         "gsfs blob must be the uploaded map's bytes"
     );
 
-    // backblaze: a single file named "{sha1}-{sha256}".
-    let bb_dir = pending.join("backblaze");
-    let bb: Vec<String> = std::fs::read_dir(&bb_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(bb.len(), 1, "exactly one backblaze blob, got {bb:?}");
-    let (sha1, sha256) = bb[0]
-        .split_once('-')
-        .expect("backblaze blob is named {sha1}-{sha256}");
+    // backblaze: the pumper ships the staged blob to the store and deletes it
+    // from pending/.
+    let stored = wait_for_backblaze_mapblob(&h).await;
     assert_eq!(
-        sha256, MAP_SHA256,
-        "backblaze blob's sha256 suffix matches the map"
-    );
-    assert_eq!(
-        sha1.len(),
-        40,
-        "backblaze blob's prefix is a sha1 hex digest"
-    );
-    assert!(
-        sha1.chars().all(|ch| ch.is_ascii_hexdigit()),
-        "sha1 prefix is hex: {sha1}"
-    );
-    assert_eq!(
-        std::fs::read(bb_dir.join(&bb[0])).unwrap().as_slice(),
+        stored.as_slice(),
         bytes,
-        "backblaze blob must be the uploaded map's bytes"
+        "the mapblob in backblaze must be the uploaded map's bytes"
+    );
+    assert_eq!(
+        std::fs::read_dir(pending.join("backblaze"))
+            .unwrap()
+            .count(),
+        0,
+        "pending/backblaze should be drained once the blob is stored"
     );
 
     // The scratch copy used during staging is cleaned up.
@@ -936,6 +923,64 @@ async fn upload_stages_blob_by_hash_for_delivery() {
         0,
         "pending/tmp should be empty after a successful upload"
     );
+}
+
+/// Wait for the Backblaze pumper to put the sample map in the local store, and
+/// return what it stored.
+async fn wait_for_backblaze_mapblob(h: &Harness) -> Vec<u8> {
+    let path = h
+        .backblaze_dir()
+        .join("seventyseven-mapblob")
+        .join(MAP_SHA256);
+    for _ in 0..150 {
+        if let Ok(stored) = std::fs::read(&path) {
+            return stored;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("mapblob never reached the backblaze store at {path:?}");
+}
+
+/// The full download round trip: upload a map, let the pumper store it in
+/// Backblaze, and download it back by hash, byte for byte. With GSFS off this
+/// is the Backblaze fallback in `/api/maps/{hash}`.
+#[tokio::test]
+async fn uploaded_map_downloads_back_from_backblaze() {
+    let h = Harness::start().await;
+    let c = client();
+    let owner = register(&c, &h, "dlowner").await;
+    upload_map(&c, &h, Some(&owner), "e2edownload.scx").await;
+    wait_for_backblaze_mapblob(&h).await;
+
+    let resp = c
+        .get(h.url(&format!("/api/maps/{MAP_SHA256}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()["cache-control"],
+        "no-store",
+        "downloads bump a counter, so must never be cached"
+    );
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(body.as_ref(), sample_map().await, "downloaded bytes differ");
+}
+
+/// A mapblob Backblaze does not have is a 404, not a 500.
+#[tokio::test]
+async fn download_of_an_unknown_mapblob_is_not_found() {
+    let h = Harness::start().await;
+    let c = client();
+    let missing = "0".repeat(64);
+    let resp = c
+        .get(h.url(&format!("/api/maps/{missing}")))
+        // Skip the download counter, which insists the map exists.
+        .header("user-agent", "norecord")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 /// The units endpoint lists exactly the units whose "use default settings" flag is
@@ -2420,18 +2465,21 @@ async fn blackholed_map_is_gone_from_every_surface() {
         .db_text("select mapblob2 from map where id = $1", internal)
         .await;
 
-    // Before blackholing, the blob route must NOT 404. The download backend
-    // (GSFS/Backblaze) is switched off in e2e, so the handler fails *after* the
-    // access gate rather than returning the map — in practice the connection
-    // drops mid-response, which is why a transport error counts as passing here.
-    // That is still distinguishable from the gate's clean 404, and it is the only
-    // thing pinning the gate open: a gate stuck on "hidden" would 404 here and
-    // otherwise look identical to a correctly blackholed map on every other
-    // assertion in this test.
-    let ungated = c.get(h.url(&format!("/api/maps/{mapblob}"))).send().await;
-    assert!(
-        !matches!(&ungated, Ok(r) if r.status() == StatusCode::NOT_FOUND),
-        "a map that is not blackholed must get past the blob gate, got {ungated:?}"
+    // Before blackholing, the blob route must serve the map. This is the only
+    // thing pinning the access gate open: a gate stuck on "hidden" would 404
+    // here and otherwise look identical to a correctly blackholed map on every
+    // other assertion in this test. Wait for the pumper first, or a download
+    // that races it 404s for the honest reason that the blob isn't stored yet.
+    wait_for_backblaze_mapblob(&h).await;
+    let ungated = c
+        .get(h.url(&format!("/api/maps/{mapblob}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ungated.status(),
+        StatusCode::OK,
+        "a map that is not blackholed must get past the blob gate"
     );
 
     assert_eq!(

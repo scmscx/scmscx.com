@@ -87,6 +87,7 @@ pub(crate) async fn insert_parsed_map(
         bb8_postgres::PostgresConnectionManager<bb8_postgres::tokio_postgres::NoTls>,
     >,
     modified_time: Option<i64>,
+    backblaze: &dyn backblaze::Backblaze,
 ) -> Result<i64, anyhow::Error> {
     let insert = parsed.insert.expect("should never happen");
 
@@ -172,7 +173,7 @@ pub(crate) async fn insert_parsed_map(
         )
         .await?;
 
-        bwcommon::denormalize_map_tx(map_id, &mut tx).await?;
+        bwcommon::denormalize_map_tx(map_id, &mut tx, backblaze).await?;
 
         tx.commit().await?;
 

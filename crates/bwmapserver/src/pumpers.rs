@@ -1,9 +1,8 @@
 use anyhow::Result;
-use async_stream::stream;
-use backblaze::api::{b2_authorize_account, b2_get_upload_url, b2_upload_file};
-use bytes::BytesMut;
+use std::sync::Arc;
+
+use backblaze::Backblaze;
 use common::{register_counter, register_gauge, register_histogram};
-use tokio::io::AsyncReadExt;
 use tracing::{error, info, warn};
 
 /// Best-effort count of files in a pumper's pending directory, for the
@@ -107,173 +106,95 @@ pub async fn start_gsfs_pumper(client: reqwest::Client) -> Result<()> {
     Ok(())
 }
 
-pub async fn start_backblaze_pumper(client: reqwest::Client) -> Result<()> {
-    info!("starting backblaze pumper");
+/// Ship staged mapblobs from `./pending/backblaze` to Backblaze. Each file is
+/// named `{sha1}-{sha256}` and is deleted once stored; a failure leaves it for
+/// the next pass. Authorization, upload URLs and B2's retry rules are the
+/// store's business.
+pub async fn start_backblaze_pumper(backblaze: Arc<dyn Backblaze>) -> Result<()> {
+    info!(store = %backblaze.describe(), "starting backblaze pumper");
 
     tokio::fs::create_dir_all("./pending/backblaze").await?;
 
-    match std::env::var("BACKBLAZE_DISABLED") {
-        Ok(v) if v == "true" => {
-            warn!("backblaze is DISABLED, maps will NOT be uploaded to backblaze!!!");
-            return Ok(());
-        }
-        _ => {}
-    }
-
     tokio::task::spawn(async move {
-        'full_retry: loop {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-            let api_info = match b2_authorize_account(
-                &client,
-                &std::env::var("BACKBLAZE_KEY_ID").unwrap(),
-                &std::env::var("BACKBLAZE_APPLICATION_KEY").unwrap(),
+            register_gauge!(
+                "scmscx",
+                pumper_pending_files,
+                "Files currently waiting in a pumper's pending directory",
+                pumper = "backblaze"
             )
-            .await
-            {
+            .set(count_pending("./pending/backblaze").await);
+
+            let mut entries = match tokio::fs::read_dir("./pending/backblaze").await {
                 Ok(v) => v,
                 Err(e) => {
-                    error!("Failed to authorize account: {e}");
+                    error!("could not readdir: {e:?}");
                     continue;
                 }
             };
 
-            let upload_url = match b2_get_upload_url(
-                &client,
-                &api_info,
-                &std::env::var("BACKBLAZE_MAPBLOB_BUCKET").unwrap(),
-            )
-            .await
-            {
-                Ok(upload_url) => upload_url,
-                Err(e) => {
-                    error!("Failed to get upload url, trying again: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let Ok(filename) = entry.file_name().into_string() else {
+                    error!("could not stringify filename: {:?}", entry.file_name());
                     continue;
-                }
-            };
-
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-                register_gauge!(
-                    "scmscx",
-                    pumper_pending_files,
-                    "Files currently waiting in a pumper's pending directory",
-                    pumper = "backblaze"
-                )
-                .set(count_pending("./pending/backblaze").await);
-
-                let mut entries = match tokio::fs::read_dir("./pending/backblaze").await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("could not readdir: {e:?}");
-                        continue;
-                    }
+                };
+                let Some((_sha1, sha256)) = filename.split_once('-') else {
+                    error!("pending backblaze file is not named {{sha1}}-{{sha256}}: {filename:?}");
+                    continue;
                 };
 
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    let Ok(filename) = entry.file_name().into_string() else {
-                        error!("could not stringify filename: {:?}", entry.file_name());
-                        continue;
-                    };
+                info!("attempting to upload file: {filename}");
+                let len = entry.metadata().await.map_or(0, |m| m.len());
 
-                    info!("attempting to upload file: {filename}");
-
-                    let mut split = filename.split('-');
-                    let Some(sha1) = split.next() else {
-                        error!("could not extract sha1 part: {:?}", filename);
-                        continue;
-                    };
-                    let Some(sha256) = split.next() else {
-                        error!("could not extract sha256 part: {:?}", filename);
-                        continue;
-                    };
-
-                    let mut file = match tokio::fs::File::open(entry.path()).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("failed to open file: {e:?}");
-                            continue;
-                        }
-                    };
-
-                    let metadata = match file.metadata().await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("failed to get file metadata: {e:?}");
-                            continue;
-                        }
-                    };
-
-                    let sm = stream! {
-                        loop {
-                            let mut bytes = BytesMut::with_capacity(8 * 1024 * 1024);
-                            let bytes_read = file.read_buf(&mut bytes).await?;
-                            if bytes_read == 0 {
-                                break;
-                            }
-
-                            yield anyhow::Ok(bytes);
-                        }
-                    };
-
-                    match b2_upload_file(
-                        &client,
-                        &upload_url,
-                        sha256,
-                        metadata.len() as usize,
-                        sha1.to_owned(),
-                        sm,
+                let Ok(hash) = sha256.parse() else {
+                    error!("pending backblaze file is not named {{sha1}}-{{sha256}}: {filename:?}");
+                    continue;
+                };
+                if let Err(e) = backblaze.put_mapblob(hash, &entry.path()).await {
+                    register_counter!(
+                        "scmscx",
+                        pumper_uploads,
+                        "Background pumper upload attempts, by pumper and result",
+                        pumper = "backblaze",
+                        result = "error"
                     )
-                    .await
-                    {
-                        Ok(()) => {
-                            register_counter!(
-                                "scmscx",
-                                pumper_uploads,
-                                "Background pumper upload attempts, by pumper and result",
-                                pumper = "backblaze",
-                                result = "success"
-                            )
-                            .inc();
-                            register_histogram!(
-                                "scmscx",
-                                pumper_upload_bytes,
-                                "Payload sizes uploaded by a pumper, in bytes",
-                                common::telemetry::size_buckets(),
-                                pumper = "backblaze"
-                            )
-                            .observe(metadata.len() as f64);
-                        }
-                        Err(e) => {
-                            register_counter!(
-                                "scmscx",
-                                pumper_uploads,
-                                "Background pumper upload attempts, by pumper and result",
-                                pumper = "backblaze",
-                                result = "error"
-                            )
-                            .inc();
-                            error!("failed to b2_upload_file: {e}");
-                            continue 'full_retry;
-                        }
-                    }
-
-                    // Only proceed the file to the next stage if it was uploaded successfully.
-                    match tokio::fs::remove_file(entry.path()).await {
-                        Ok(()) => {}
-                        Err(e) => {
-                            error!("failed to remove file: {e}");
-                            continue;
-                        }
-                    }
-
-                    info!(
-                        "Successfully uploaded file to backblaze: {}",
-                        entry.path().display()
-                    );
+                    .inc();
+                    error!("failed to upload {filename} to backblaze: {e:#}");
+                    // The store has already retried; give it a rest before the
+                    // next pass.
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    break;
                 }
+
+                register_counter!(
+                    "scmscx",
+                    pumper_uploads,
+                    "Background pumper upload attempts, by pumper and result",
+                    pumper = "backblaze",
+                    result = "success"
+                )
+                .inc();
+                register_histogram!(
+                    "scmscx",
+                    pumper_upload_bytes,
+                    "Payload sizes uploaded by a pumper, in bytes",
+                    common::telemetry::size_buckets(),
+                    pumper = "backblaze"
+                )
+                .observe(len as f64);
+
+                // Only proceed the file to the next stage if it was uploaded successfully.
+                if let Err(e) = tokio::fs::remove_file(entry.path()).await {
+                    error!("failed to remove file: {e}");
+                    continue;
+                }
+
+                info!(
+                    "Successfully uploaded file to backblaze: {}",
+                    entry.path().display()
+                );
             }
         }
     });

@@ -4,17 +4,12 @@ mod encode;
 mod render;
 
 use anyhow::Result;
-use backblaze::api::{
-    b2_authorize_account, b2_download_file_by_name, b2_get_upload_url, b2_upload_file,
-    B2AuthorizeAccount, B2Error,
-};
+use backblaze::Backblaze;
 use bwblob::{ChkblobHash, EncodedChkblob, MapblobHash};
 use common::{register_counter, register_gauge, register_histogram};
-use futures_util::StreamExt;
 use render::RenderResult;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use tracing_log::LogTracer;
 use tracing_subscriber::{fmt::format::FmtSpan, layer::SubscriberExt, EnvFilter, Layer};
@@ -22,20 +17,6 @@ use tracing_subscriber::{fmt::format::FmtSpan, layer::SubscriberExt, EnvFilter, 
 use crate::config::Config;
 use crate::db::{DbPool, UnrenderedMap};
 use crate::render::RenderContext;
-
-struct B2Auth {
-    auth: Option<B2AuthorizeAccount>,
-}
-
-impl B2Auth {
-    fn new() -> Self {
-        Self { auth: None }
-    }
-
-    fn invalidate(&mut self) {
-        self.auth = None;
-    }
-}
 
 /// Set of map ids currently somewhere in the pipeline, used by the DB fetcher to
 /// avoid re-dispatching a map it has already handed off. Guarded by a std Mutex
@@ -282,7 +263,7 @@ async fn run() -> Result<()> {
     info!("Database pool initialized");
 
     let http_client = reqwest::Client::new();
-    let b2_auth = Arc::new(Mutex::new(B2Auth::new()));
+    let backblaze = backblaze::from_env(http_client.clone())?;
 
     // Create temp directory
     tokio::fs::create_dir_all(&config.temp_dir).await?;
@@ -385,7 +366,7 @@ async fn run() -> Result<()> {
         let tx = render_tx.clone();
         let config = config.clone();
         let client = http_client.clone();
-        let b2_auth = b2_auth.clone();
+        let backblaze = backblaze.clone();
         let pipeline_slots = pipeline_slots.clone();
         tokio::spawn(async move {
             download_worker(
@@ -394,7 +375,7 @@ async fn run() -> Result<()> {
                 tx,
                 &config,
                 &client,
-                &b2_auth,
+                backblaze.as_ref(),
                 &pipeline_slots,
             )
             .await;
@@ -552,7 +533,7 @@ async fn download_worker(
     tx: async_channel::Sender<RenderJob>,
     config: &Config,
     client: &reqwest::Client,
-    b2_auth: &Mutex<B2Auth>,
+    backblaze: &dyn Backblaze,
     pipeline_slots: &Arc<tokio::sync::Semaphore>,
 ) {
     info!(worker_id = worker_id, "Download worker started");
@@ -585,36 +566,18 @@ async fn download_worker(
         let download_source = match gsfs_result {
             Ok(()) => "gsfs",
             Err(e) => {
-                if config.backblaze_disabled {
-                    register_counter!(
-                        "scmscx",
-                        render_stage,
-                        "Render pipeline stage outcomes, by stage and result",
-                        stage = "download",
-                        result = "error"
-                    )
-                    .inc();
-                    error!(
-                        worker_id = worker_id,
-                        chkblob_hash = %map.chkblob_hash,
-                        mapblob_hash = %map.mapblob_hash,
-                        error = %e,
-                        "GSFS download failed and Backblaze is disabled; cannot fetch map"
-                    );
-                    continue;
-                }
-
                 info!(
                     worker_id = worker_id,
                     chkblob_hash = %map.chkblob_hash,
                     mapblob_hash = %map.mapblob_hash,
                     error = %e,
-                    "GSFS download failed, falling back to Backblaze B2"
+                    "GSFS download failed, falling back to Backblaze"
                 );
 
-                if let Err(e) =
-                    download_from_b2_and_upload_to_gsfs(config, client, b2_auth, &map, &temp_path)
-                        .await
+                if let Err(e) = download_from_backblaze_and_upload_to_gsfs(
+                    config, client, backblaze, &map, &temp_path,
+                )
+                .await
                 {
                     register_counter!(
                         "scmscx",
@@ -629,7 +592,7 @@ async fn download_worker(
                         chkblob_hash = %map.chkblob_hash,
                         mapblob_hash = %map.mapblob_hash,
                         error = %e,
-                        "Failed to download map from B2"
+                        "Failed to download map from Backblaze"
                     );
                     continue;
                 }
@@ -637,11 +600,11 @@ async fn download_worker(
             }
         };
 
-        // Extract the CHK and store it: B2 first (the system of record), then
-        // GSFS (the cache). A map is only marked rendered after this succeeds,
-        // so `rendered = true` implies its chkblob is in B2. A failure drops the
+        // Extract the CHK and store it: Backblaze first (the system of record),
+        // then GSFS (the cache). A map is only marked rendered after this succeeds,
+        // so `rendered = true` implies its chkblob is in Backblaze. A failure drops the
         // job and the map is retried on the next poll, like any other stage.
-        if let Err(e) = store_chkblob(config, client, b2_auth, &map, &temp_path).await {
+        if let Err(e) = store_chkblob(config, client, backblaze, &map, &temp_path).await {
             register_counter!(
                 "scmscx",
                 render_stage,
@@ -1120,40 +1083,10 @@ async fn upload_worker(
     info!(worker_id = worker_id, "Upload worker shutting down");
 }
 
-const MAPBLOB_BUCKET_NAME: &str = "seventyseven-mapblob";
-
-/// `seventyseven-chkblob`, by *id*: `b2_get_upload_url` takes the id, not the
-/// name. Extracted chkblobs live here keyed by their sha256. B2 is the system of
-/// record for chkblobs; GSFS is a read-through cache in front of it.
-const CHKBLOB_BUCKET_ID: &str = "18eb0f8e7e262cd0ae250d1c";
-
-async fn get_or_refresh_b2_auth(
-    config: &Config,
-    client: &reqwest::Client,
-    b2_auth: &Mutex<B2Auth>,
-) -> Result<B2AuthorizeAccount> {
-    let mut lock = b2_auth.lock().await;
-    if let Some(ref auth) = lock.auth {
-        return Ok(auth.clone());
-    }
-    debug!("Authenticating with Backblaze B2");
-    let (Some(key_id), Some(application_key)) = (
-        config.backblaze_key_id.as_deref(),
-        config.backblaze_application_key.as_deref(),
-    ) else {
-        anyhow::bail!(
-            "Backblaze B2 unavailable: BACKBLAZE_KEY_ID / BACKBLAZE_APPLICATION_KEY not set"
-        );
-    };
-    let auth = b2_authorize_account(client, key_id, application_key).await?;
-    lock.auth = Some(auth.clone());
-    Ok(auth)
-}
-
 async fn store_chkblob(
     config: &Config,
     client: &reqwest::Client,
-    b2_auth: &Mutex<B2Auth>,
+    backblaze: &dyn Backblaze,
     map: &UnrenderedMap,
     temp_path: &str,
 ) -> Result<()> {
@@ -1167,6 +1100,8 @@ async fn store_chkblob(
         .await??
     };
 
+    backblaze.put_chkblob(&encoded).await?;
+
     register_histogram!(
         "scmscx",
         render_payload_bytes,
@@ -1176,11 +1111,7 @@ async fn store_chkblob(
     )
     .observe(encoded.len() as f64);
 
-    if !config.backblaze_disabled {
-        upload_chkblob_to_b2(config, client, b2_auth, &encoded).await?;
-    }
-
-    // GSFS is a cache: B2 already has the bytes, so a miss here is not fatal.
+    // GSFS is a cache: Backblaze already has the chk, so a miss here is not fatal.
     if let Err(e) = common::gsfs::gsfs_put_chkblob(client, &config.gsfsfe_endpoint, encoded).await {
         warn!(
             chkblob_hash = %map.chkblob_hash,
@@ -1192,115 +1123,25 @@ async fn store_chkblob(
     Ok(())
 }
 
-async fn upload_chkblob_to_b2(
+async fn download_from_backblaze_and_upload_to_gsfs(
     config: &Config,
     client: &reqwest::Client,
-    b2_auth: &Mutex<B2Auth>,
-    chkblob: &EncodedChkblob,
-) -> Result<()> {
-    let chkblob_hash = &chkblob.hash().to_string();
-    let data = chkblob.as_bytes().to_vec();
-    let sha1 = {
-        use sha1::Digest;
-        format!("{:x}", sha1::Sha1::digest(&data))
-    };
-
-    // One retry with fresh credentials: B2 tokens expire after 24h, and this
-    // process lives longer than that.
-    let mut reauthed = false;
-    loop {
-        let api_info = get_or_refresh_b2_auth(config, client, b2_auth).await?;
-        let result = async {
-            // An upload URL must not be shared by concurrent uploads, so take a
-            // fresh one each time; b2_get_upload_url is a free (class A) call.
-            let upload_url = b2_get_upload_url(client, &api_info, CHKBLOB_BUCKET_ID).await?;
-            let body = futures_util::stream::iter([Ok::<_, std::io::Error>(data.clone())]);
-            b2_upload_file(
-                client,
-                &upload_url,
-                chkblob_hash,
-                data.len(),
-                sha1.clone(),
-                body,
-            )
-            .await
-        }
-        .await;
-
-        match result {
-            Ok(()) => return Ok(()),
-            Err(B2Error::BadAuthToken(_) | B2Error::ExpiredAuthToken(_)) if !reauthed => {
-                warn!(chkblob_hash = %chkblob_hash, "B2 auth token expired, re-authenticating");
-                b2_auth.lock().await.invalidate();
-                reauthed = true;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-async fn download_from_b2_and_upload_to_gsfs(
-    config: &Config,
-    client: &reqwest::Client,
-    b2_auth: &Mutex<B2Auth>,
+    backblaze: &dyn Backblaze,
     map: &UnrenderedMap,
     dest_path: &str,
 ) -> Result<()> {
-    let api_info = get_or_refresh_b2_auth(config, client, b2_auth).await?;
-
     debug!(
         chkblob_hash = %map.chkblob_hash,
         mapblob_hash = %map.mapblob_hash,
-        bucket = MAPBLOB_BUCKET_NAME,
-        "Downloading mapblob from Backblaze B2"
+        "Downloading mapblob from Backblaze"
     );
-
-    let download_result = b2_download_file_by_name(
-        client,
-        &api_info,
-        MAPBLOB_BUCKET_NAME,
-        &map.mapblob_hash.to_string(),
-    )
-    .await;
-
-    let mut stream = match download_result {
-        Ok(stream) => stream,
-        Err(B2Error::BadAuthToken(_) | B2Error::ExpiredAuthToken(_)) => {
-            warn!(
-                chkblob_hash = %map.chkblob_hash,
-                mapblob_hash = %map.mapblob_hash,
-                "B2 auth token expired, re-authenticating"
-            );
-            b2_auth.lock().await.invalidate();
-            let api_info = get_or_refresh_b2_auth(config, client, b2_auth).await?;
-            b2_download_file_by_name(
-                client,
-                &api_info,
-                MAPBLOB_BUCKET_NAME,
-                &map.mapblob_hash.to_string(),
-            )
-            .await?
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let mut file = tokio::fs::File::create(dest_path).await?;
-    let mut total_bytes: usize = 0;
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        total_bytes += chunk.len();
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
-    }
-
-    tokio::io::AsyncWriteExt::flush(&mut file).await?;
-    drop(file);
-
+    backblaze
+        .get_mapblob_to_file(map.mapblob_hash, Path::new(dest_path))
+        .await?;
     debug!(
         chkblob_hash = %map.chkblob_hash,
         mapblob_hash = %map.mapblob_hash,
-        size = total_bytes,
-        "Downloaded from B2, uploading to GSFS"
+        "Downloaded from Backblaze, uploading to GSFS"
     );
 
     // Stream the mapblob straight from disk rather than buffering it (maps can
@@ -1316,7 +1157,7 @@ async fn download_from_b2_and_upload_to_gsfs(
         warn!(
             mapblob_hash = %map.mapblob_hash,
             error = %e,
-            "Failed to upload to GSFS after B2 download, continuing with render"
+            "Failed to upload to GSFS after Backblaze download, continuing with render"
         );
     }
 

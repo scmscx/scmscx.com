@@ -17,7 +17,6 @@ use axum::routing::{get, post};
 use axum::{Router, ServiceExt};
 use bwcommon::MyError;
 use common::{register_counter, register_gauge};
-use futures::lock::Mutex;
 use handlebars::DirectorySourceOptions;
 use serde::Deserialize;
 use tower::Layer;
@@ -29,7 +28,6 @@ use tower_http::normalize_path::NormalizePathLayer;
 use tower_http::services::ServeDir;
 use tracing::info;
 
-use crate::api::maps::{BackblazeAuth, BackblazeAuthState};
 use crate::pumpers::{start_backblaze_pumper, start_gsfs_pumper};
 use crate::ratelimit::UsernameLoginLimiter;
 use crate::util::is_dev_mode;
@@ -203,21 +201,10 @@ pub(crate) async fn start() -> Result<()> {
     // (PROMETHEUS_ENDPOINT, required), and start the runtime/process reporter.
     common::telemetry::init(env!("CARGO_PKG_VERSION")).await;
 
-    // Fail loud on a Backblaze misconfiguration rather than silently not
-    // uploading maps. Backblaze must be turned off explicitly, never by accident.
-    if std::env::var("BACKBLAZE_DISABLED").as_deref() != Ok("true") {
-        for var in [
-            "BACKBLAZE_KEY_ID",
-            "BACKBLAZE_APPLICATION_KEY",
-            "BACKBLAZE_MAPBLOB_BUCKET",
-        ] {
-            std::env::var(var).map_err(|_| {
-                anyhow::anyhow!(
-                    "{var} not set (set BACKBLAZE_DISABLED=true to run without Backblaze)"
-                )
-            })?;
-        }
-    }
+    // Where mapblobs are kept for good: real B2, or a local directory in
+    // development. Fails here, at startup, if neither is configured.
+    let reqwest_client = reqwest::Client::new();
+    let backblaze = backblaze::from_env(reqwest_client.clone())?;
 
     let db_pool = setup_db().await?;
 
@@ -307,12 +294,8 @@ pub(crate) async fn start() -> Result<()> {
             .as_str(),
     )?);
 
-    let backblaze_auth: BackblazeAuthState = Arc::new(Mutex::new(BackblazeAuth::default()));
-
     // Pump files up to backblaze
-    let reqwest_client = reqwest::Client::new();
-
-    start_backblaze_pumper(reqwest_client.clone()).await?;
+    start_backblaze_pumper(backblaze.clone()).await?;
     start_gsfs_pumper(reqwest_client.clone()).await?;
 
     let username_limiter = Arc::new(UsernameLoginLimiter::new());
@@ -532,7 +515,7 @@ pub(crate) async fn start() -> Result<()> {
             .layer(Extension(handlebars))
             .layer(Extension(strings.clone()))
             .layer(Extension(manifest))
-            .layer(Extension(backblaze_auth))
+            .layer(Extension(backblaze))
             .layer(Extension(username_limiter))
             // Outermost timing layer, so it spans every middleware below it —
             // including `user_session` and `postgres_logging`, which hit the
@@ -660,13 +643,6 @@ mod tests {
         assert!(chunk.name.is_none());
         assert!(chunk.isEntry.is_none());
         assert!(chunk.css.is_none());
-    }
-
-    #[test]
-    fn backblaze_auth_default_is_empty() {
-        let auth = BackblazeAuth::default();
-        assert_eq!(auth.version, 0);
-        assert!(auth.auth.is_none());
     }
 }
 

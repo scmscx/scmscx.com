@@ -1,12 +1,9 @@
 use anyhow::anyhow;
 use anyhow::Result;
-use backblaze::api::b2_authorize_account;
-use backblaze::api::b2_download_file_by_name;
+use backblaze::Backblaze;
 use bb8_postgres::tokio_postgres::Transaction;
 use bwblob::{ChkblobHash, MapblobHash};
 use bwmap::ParsedChk;
-use reqwest::Client;
-use tokio::io::AsyncWriteExt;
 
 pub fn calculate_perceptual_hashes(minimap: &Vec<u8>) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     use image::ImageDecoder;
@@ -445,7 +442,11 @@ async fn update_chkdenorm(
     anyhow::Ok(())
 }
 
-pub async fn denormalize_map_tx(map_id: i64, tx: &mut Transaction<'_>) -> Result<()> {
+pub async fn denormalize_map_tx(
+    map_id: i64,
+    tx: &mut Transaction<'_>,
+    backblaze: &dyn Backblaze,
+) -> Result<()> {
     let chk_hash: Option<String> = tx
         .query_one("select chkblob from map where map.id = $1", &[&map_id])
         .await?
@@ -461,43 +462,20 @@ pub async fn denormalize_map_tx(map_id: i64, tx: &mut Transaction<'_>) -> Result
             .try_get::<_, String>(0)?
             .parse()?;
 
-        const MAPBLOB_BUCKET_NAME: &str = "seventyseven-mapblob";
-        let client = Client::new();
-
-        let api_info = b2_authorize_account(
-            &client,
-            &std::env::var("BACKBLAZE_KEY_ID").unwrap(),
-            &std::env::var("BACKBLAZE_APPLICATION_KEY").unwrap(),
-        )
-        .await?;
-
-        let mut stream = b2_download_file_by_name(
-            &client,
-            &api_info,
-            MAPBLOB_BUCKET_NAME,
-            &mapblob_hash.to_string(),
-        )
-        .await?;
-
         let tmp_filename = format!("/tmp/{}.scx", uuid::Uuid::new_v4().as_simple());
-        let mut file = tokio::fs::File::create(&tmp_filename).await?;
-
-        use futures_util::stream::StreamExt;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            file.write_all(&chunk).await?;
-        }
-
-        file.shutdown().await?;
-
-        drop(file);
-
-        let (chk, encoded) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let chk = bwmpq::extract_chkblob(std::path::Path::new(&tmp_filename))?;
+        backblaze
+            .get_mapblob_to_file(mapblob_hash, std::path::Path::new(&tmp_filename))
+            .await?;
+        let path = tmp_filename.clone();
+        let extracted = tokio::task::spawn_blocking(move || -> Result<_> {
+            let chk = bwmpq::extract_chkblob(std::path::Path::new(&path))?;
             let encoded = chk.encode()?;
             Ok((chk, encoded))
         })
-        .await??;
+        .await?;
+        let _ = tokio::fs::remove_file(&tmp_filename).await;
+        let (chk, encoded) = extracted?;
+
         tx.execute("INSERT INTO chkblob (hash, ver, length, data) VALUES ($1, 1, $2, $3) ON CONFLICT DO NOTHING RETURNING Cast((xmax = 0) as boolean) AS inserted",
     &[&chk.hash().to_string(), &(chk.len() as i64), &encoded.as_bytes()]).await?;
 

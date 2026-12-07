@@ -200,7 +200,7 @@ impl Harness {
         let app_fd = app_listener.as_raw_fd();
         let prom_fd = prom_listener.as_raw_fd();
 
-        // Prod mode, Backblaze/GSFS off, a small pool (parallel tests share one
+        // Prod mode, GSFS off, Backblaze in a local directory, a small pool (parallel tests share one
         // Postgres), and inherited listener fds so instances never race.
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_scmscx-com"));
         cmd.current_dir(&work_dir) // ./dist symlinked in; ./pending/ stays in /tmp
@@ -212,7 +212,9 @@ impl Harness {
             .env("DB_DATABASE", &db)
             .env("DB_PASSWORD", &pg.password)
             .env("DB_CONNECTIONS", "4")
-            .env("BACKBLAZE_DISABLED", "true")
+            .env("BACKBLAZE_LOCAL_DIR", work_dir.join("backblaze"))
+            .env_remove("BACKBLAZE_KEY_ID")
+            .env_remove("BACKBLAZE_APPLICATION_KEY")
             .env("ROOT_DIR", root.join("app/web"))
             .env("RUST_LOG", "warn")
             .env_remove("DEV_MODE")
@@ -308,6 +310,12 @@ impl Harness {
     /// where uploads land before the delivery pumpers ship them.
     pub fn pending_dir(&self) -> PathBuf {
         self.work_dir.join("pending")
+    }
+
+    /// The directory standing in for Backblaze B2 (`BACKBLAZE_LOCAL_DIR`):
+    /// `<dir>/<bucket name>/<blob hash>`.
+    pub fn backblaze_dir(&self) -> PathBuf {
+        self.work_dir.join("backblaze")
     }
 
     /// Read a single text column from this test's database (as the superuser),
